@@ -210,6 +210,9 @@ impl Decompressor {
                     }
                 }
                 QueuedOutput::Backref { dist, length } => {
+                    if dist > output_index {
+                        return Err(DecompressionError::DistanceTooFarBack);
+                    }
                     let length: usize = length.into();
                     let n = length.min(output.len() - output_index);
                     for i in 0..n {
@@ -1422,5 +1425,123 @@ mod tests {
             err,
             TestDecompressionError::ProdError(DecompressionError::BadLiteralLengthHuffmanTree)
         );
+    }
+
+    struct ZlibBitWriter {
+        bytes: Vec<u8>,
+        cur_byte: u8,
+        bit_pos: u8,
+    }
+
+    impl ZlibBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur_byte: 0,
+                bit_pos: 0,
+            }
+        }
+
+        fn push_bit(&mut self, bit: u8) {
+            self.cur_byte |= (bit & 1) << self.bit_pos;
+            self.bit_pos += 1;
+            if self.bit_pos == 8 {
+                self.bytes.push(self.cur_byte);
+                self.cur_byte = 0;
+                self.bit_pos = 0;
+            }
+        }
+
+        fn write_lsb(&mut self, val: u32, n: usize) {
+            for i in 0..n {
+                self.push_bit(((val >> i) & 1) as u8);
+            }
+        }
+
+        fn write_msb(&mut self, val: u32, n: usize) {
+            for i in (0..n).rev() {
+                self.push_bit(((val >> i) & 1) as u8);
+            }
+        }
+
+        fn write_fixed_sym(&mut self, sym: u32) {
+            match sym {
+                0..=143 => self.write_msb(0b0011_0000 + sym, 8),
+                144..=255 => self.write_msb(0b1_1001_0000 + (sym - 144), 9),
+                256..=279 => self.write_msb(sym - 256, 7),
+                280..=287 => self.write_msb(0b1100_0000 + (sym - 280), 8),
+                _ => panic!("invalid fixed lit/len symbol {sym}"),
+            }
+        }
+
+        fn align_byte(&mut self) {
+            if self.bit_pos != 0 {
+                self.bytes.push(self.cur_byte);
+                self.cur_byte = 0;
+                self.bit_pos = 0;
+            }
+        }
+
+        fn finish_with_adler32(mut self, payload: &[u8]) -> Vec<u8> {
+            self.align_byte();
+            self.bytes
+                .extend_from_slice(&simd_adler32::adler32(&payload).to_be_bytes());
+            self.bytes
+        }
+    }
+
+    #[test]
+    fn queued_backref_compacted_output_does_not_underflow() {
+        // Valid zlib stream: literals [0x00, 0x7f] + backreference (dist=2, len=5) -> 7 bytes.
+        let expected = [0x00, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00];
+        let mut bw = ZlibBitWriter::new();
+        bw.write_lsb(0x78, 8);
+        bw.write_lsb(0x01, 8);
+        bw.write_lsb(1, 1); // BFINAL = 1
+        bw.write_lsb(1, 2); // BTYPE = 01 (Fixed Huffman)
+        bw.write_fixed_sym(0x00);
+        bw.write_fixed_sym(0x7f);
+        bw.write_fixed_sym(259); // length = 5
+        bw.write_msb(1, 5); // distance code 1 -> dist = 2
+        bw.write_fixed_sym(256); // EOB
+        let input = bw.finish_with_adler32(&expected);
+
+        assert_eq!(decompress_to_vec(&input).unwrap(), expected);
+        assert_eq!(
+            miniz_oxide::inflate::decompress_to_vec_zlib(&input).unwrap(),
+            expected
+        );
+
+        // Resuming the queued backreference with output_position < dist must return
+        // DistanceTooFarBack instead of panicking on usize underflow.
+        for output_position in [0, 1] {
+            let mut dec = Decompressor::new();
+            let mut out1 = [0u8; 4];
+            let (consumed, written) = dec.read(&input, &mut out1, 0).unwrap();
+            assert_eq!(written, 4);
+            assert_eq!(out1, expected[..4]);
+            assert!(!dec.is_done());
+
+            let mut scratch = [0u8; 4];
+            assert_eq!(
+                dec.read(&input[consumed..], &mut scratch, output_position),
+                Err(DecompressionError::DistanceTooFarBack)
+            );
+        }
+
+        // Retaining the last `dist` bytes in the compacted output buffer continues normally.
+        let mut dec = Decompressor::new();
+        let mut out1 = [0u8; 4];
+        let (consumed, written) = dec.read(&input, &mut out1, 0).unwrap();
+        assert_eq!(written, 4);
+        assert!(!dec.is_done());
+
+        let mut out2 = [0u8; 8];
+        out2[..2].copy_from_slice(&out1[2..4]);
+        let (consumed2, written2) = dec.read(&input[consumed..], &mut out2, 2).unwrap();
+        assert_eq!(consumed + consumed2, input.len());
+        assert_eq!(written2, 3);
+        assert!(dec.is_done());
+        assert_eq!(&out2[2..2 + written2], &expected[4..]);
     }
 }
