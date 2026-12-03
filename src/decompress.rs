@@ -61,6 +61,7 @@ struct BlockHeader {
 pub const LITERAL_ENTRY: u32 = 0x8000;
 pub const EXCEPTIONAL_ENTRY: u32 = 0x4000;
 pub const SECONDARY_TABLE_ENTRY: u32 = 0x2000;
+pub const INVALID_ENTRY: u32 = 0x1000;
 
 // See https://github.com/image-rs/fdeflate/issues/45 for discussion of the table sizes.
 const DEFAULT_LITLEN_TABLE_SIZE: usize = 4096;
@@ -745,13 +746,14 @@ impl<const LITLEN_TABLE_SIZE: usize, const DIST_TABLE_SIZE: usize>
                             bit_buffer.consume_bits(litlen_code_bits);
                             return Ok((CompressedBlockStatus::ReachedEndOfBlock, output_index));
                         }
-                        _ => (
+                        257..=285 => (
                             LEN_SYM_TO_LEN_BASE[litlen_symbol as usize - 257] as u32,
                             LEN_SYM_TO_LEN_EXTRA[litlen_symbol as usize - 257],
                             litlen_code_bits,
                         ),
+                        _ => return Err(DecompressionError::InvalidLiteralLengthCode),
                     }
-                } else if litlen_code_bits == 0 {
+                } else if litlen_code_bits == 0 || litlen_entry & INVALID_ENTRY != 0 {
                     return Err(DecompressionError::InvalidLiteralLengthCode);
                 } else {
                     bit_buffer.consume_bits(litlen_code_bits);
@@ -911,6 +913,8 @@ impl<const LITLEN_TABLE_SIZE: usize, const DIST_TABLE_SIZE: usize>
                     } else if litlen_symbol == 256 {
                         bit_buffer.consume_bits(litlen_code_bits);
                         return Ok((CompressedBlockStatus::ReachedEndOfBlock, output_index));
+                    } else if litlen_symbol > 285 {
+                        return Err(DecompressionError::InvalidLiteralLengthCode);
                     }
 
                     (
@@ -923,6 +927,9 @@ impl<const LITLEN_TABLE_SIZE: usize, const DIST_TABLE_SIZE: usize>
                 } else {
                     if bit_buffer.nbits < litlen_code_bits {
                         break;
+                    }
+                    if litlen_entry & INVALID_ENTRY != 0 {
+                        return Err(DecompressionError::InvalidLiteralLengthCode);
                     }
                     bit_buffer.consume_bits(litlen_code_bits);
                     return Ok((CompressedBlockStatus::ReachedEndOfBlock, output_index));
@@ -1239,6 +1246,12 @@ mod tests {
         };
         compression.build_tables(288, &FIXED_CODE_LENGTHS).unwrap();
 
+        for idx in [99, 227, 355, 483] {
+            assert_eq!(
+                FIXED_LITLEN_TABLE[idx],
+                EXCEPTIONAL_ENTRY | INVALID_ENTRY | 8
+            );
+        }
         assert_eq!(compression.litlen_table[..512], FIXED_LITLEN_TABLE);
         assert_eq!(compression.dist_table[..32], FIXED_DIST_TABLE);
     }
@@ -1422,5 +1435,198 @@ mod tests {
             err,
             TestDecompressionError::ProdError(DecompressionError::BadLiteralLengthHuffmanTree)
         );
+    }
+
+    struct ZlibBitWriter {
+        bytes: Vec<u8>,
+        cur_byte: u8,
+        bit_pos: u8,
+    }
+
+    impl ZlibBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur_byte: 0,
+                bit_pos: 0,
+            }
+        }
+
+        fn push_bit(&mut self, bit: u8) {
+            self.cur_byte |= (bit & 1) << self.bit_pos;
+            self.bit_pos += 1;
+            if self.bit_pos == 8 {
+                self.bytes.push(self.cur_byte);
+                self.cur_byte = 0;
+                self.bit_pos = 0;
+            }
+        }
+
+        fn write_lsb(&mut self, val: u32, n: usize) {
+            for i in 0..n {
+                self.push_bit(((val >> i) & 1) as u8);
+            }
+        }
+
+        fn write_msb(&mut self, val: u32, n: usize) {
+            for i in (0..n).rev() {
+                self.push_bit(((val >> i) & 1) as u8);
+            }
+        }
+
+        fn write_fixed_sym(&mut self, sym: u32) {
+            match sym {
+                0..=143 => self.write_msb(0b0011_0000 + sym, 8),
+                144..=255 => self.write_msb(0b1_1001_0000 + (sym - 144), 9),
+                256..=279 => self.write_msb(sym - 256, 7),
+                280..=287 => self.write_msb(0b1100_0000 + (sym - 280), 8),
+                _ => panic!("invalid fixed lit/len symbol {sym}"),
+            }
+        }
+
+        fn align_byte(&mut self) {
+            if self.bit_pos != 0 {
+                self.bytes.push(self.cur_byte);
+                self.cur_byte = 0;
+                self.bit_pos = 0;
+            }
+        }
+
+        fn finish_raw(self) -> Vec<u8> {
+            assert_eq!(self.bit_pos, 0, "expected byte-aligned raw stream");
+            self.bytes
+        }
+
+        fn finish_with_adler32(mut self, payload: &[u8]) -> Vec<u8> {
+            self.align_byte();
+            self.bytes
+                .extend_from_slice(&simd_adler32::adler32(&payload).to_be_bytes());
+            self.bytes
+        }
+    }
+
+    #[test]
+    fn fixed_huffman_reserved_symbols_286_287_rejected() {
+        // Careful-loop case (short stream, remaining_input.len() < 8).
+        for reserved_sym in [286, 287] {
+            for ninth_bit in [0, 1] {
+                let mut bw = ZlibBitWriter::new();
+                bw.write_lsb(0x78, 8);
+                bw.write_lsb(0x01, 8);
+                bw.write_lsb(1, 1); // BFINAL = 1
+                bw.write_lsb(1, 2); // BTYPE = 01 (Fixed Huffman)
+                bw.write_fixed_sym(0x00);
+                bw.write_fixed_sym(0x7f);
+                bw.write_fixed_sym(reserved_sym);
+                bw.write_lsb(ninth_bit, 1);
+                let input = bw.finish_with_adler32(&[0x00, 0x7f]);
+
+                assert!(miniz_oxide::inflate::decompress_to_vec_zlib(&input).is_err());
+                assert_eq!(
+                    decompress_to_vec(&input),
+                    Err(DecompressionError::InvalidLiteralLengthCode),
+                    "careful loop: reserved symbol {reserved_sym} (ninth_bit={ninth_bit}) should be rejected"
+                );
+                assert_eq!(
+                    verify_no_sensitivity_to_input_chunking(&input),
+                    Err(TestDecompressionError::ProdError(
+                        DecompressionError::InvalidLiteralLengthCode
+                    )),
+                    "chunked: reserved symbol {reserved_sym} (ninth_bit={ninth_bit}) should be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_huffman_reserved_symbols_286_287_rejected_in_fast_loop() {
+        // Two-block stream where block 1 uses reserved symbol 286/287 in place of EOB while
+        // >= 8 bytes of block 2 remain in remaining_input, with a valid Adler-32 over the
+        // concatenated literals so unpatched decoding silently returns Ok.
+        let payload = b"hiworld0123456789";
+        for reserved_sym in [286, 287] {
+            for ninth_bit in [0, 1] {
+                let mut bw = ZlibBitWriter::new();
+                bw.write_lsb(0x78, 8);
+                bw.write_lsb(0x01, 8);
+                // Block 1 (non-final fixed Huffman): "hi" followed by reserved symbol 286 or 287.
+                bw.write_lsb(0, 1); // BFINAL = 0
+                bw.write_lsb(1, 2); // BTYPE = 01
+                for &b in b"hi" {
+                    bw.write_fixed_sym(b as u32);
+                }
+                bw.write_fixed_sym(reserved_sym);
+                // Block 2: BFINAL = ninth_bit controls the 9th lookup bit in FIXED_LITLEN_TABLE.
+                bw.write_lsb(ninth_bit, 1);
+                bw.write_lsb(1, 2); // BTYPE = 01
+                for &b in b"world0123456789" {
+                    bw.write_fixed_sym(b as u32);
+                }
+                bw.write_fixed_sym(256); // EOB
+                if ninth_bit == 0 {
+                    // Empty final fixed block to terminate the stream cleanly if block 1's
+                    // reserved symbol were mistakenly treated as EOB.
+                    bw.write_lsb(1, 1); // BFINAL = 1
+                    bw.write_lsb(1, 2); // BTYPE = 01
+                    bw.write_fixed_sym(256); // EOB
+                }
+                let input = bw.finish_with_adler32(payload);
+
+                assert!(miniz_oxide::inflate::decompress_to_vec_zlib(&input).is_err());
+                assert_eq!(
+                    decompress_to_vec(&input),
+                    Err(DecompressionError::InvalidLiteralLengthCode),
+                    "fast loop: reserved symbol {reserved_sym} (ninth_bit={ninth_bit}) should be rejected"
+                );
+                assert_eq!(
+                    verify_no_sensitivity_to_input_chunking(&input),
+                    Err(TestDecompressionError::ProdError(
+                        DecompressionError::InvalidLiteralLengthCode
+                    )),
+                    "fast loop chunked: reserved symbol {reserved_sym} (ninth_bit={ninth_bit}) should be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_huffman_truncated_reserved_prefix_needs_more_input() {
+        // 3-bit fixed block header + 6 x 9-bit literal 144 (54 bits) + 7-bit prefix `1100011`
+        // shared by symbols 286 and 287 = 64 bits (8 bytes) after the 2-byte zlib header.
+        let mut bw = ZlibBitWriter::new();
+        bw.write_lsb(0x78, 8);
+        bw.write_lsb(0x01, 8);
+        bw.write_lsb(1, 1); // BFINAL = 1
+        bw.write_lsb(1, 2); // BTYPE = 01
+        for _ in 0..6 {
+            bw.write_fixed_sym(144);
+        }
+        bw.write_msb(0b110_0011, 7);
+        let prefix = bw.finish_raw();
+
+        // Truncated before the 8th bit: must report InsufficientInput, not InvalidLiteralLengthCode.
+        assert_eq!(
+            decompress_to_vec(&prefix),
+            Err(DecompressionError::InsufficientInput)
+        );
+
+        // Once the 8th bit arrives (0 -> symbol 286, 1 -> symbol 287), it must be rejected.
+        let adler = simd_adler32::adler32(&[144u8; 6].as_slice()).to_be_bytes();
+        for eighth_bit in [0u8, 1u8] {
+            let mut dec = Decompressor::new();
+            let mut out = [0u8; 16];
+            let (consumed, written) = dec.read(&prefix, &mut out, 0).unwrap();
+            assert_eq!(consumed, prefix.len());
+            assert_eq!(written, 6);
+            assert_eq!(&out[..6], &[144u8; 6]);
+            assert!(!dec.is_done());
+
+            let mut tail = vec![eighth_bit];
+            tail.extend_from_slice(&adler);
+            assert_eq!(
+                dec.read(&tail, &mut out, written),
+                Err(DecompressionError::InvalidLiteralLengthCode)
+            );
+        }
     }
 }
