@@ -13,17 +13,20 @@ use crate::{
     },
 };
 
+/// The distance symbol for a distance of 1 to 32768.
+///
+/// Above a distance of 2, the symbol is twice the position of the leading bit of `distance - 1`,
+/// plus the bit below it.
+#[inline(always)]
 pub(crate) fn distance_to_dist_sym(distance: u16) -> u8 {
-    const LOOKUP: [u8; 16] = [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7];
-    if distance <= 16 {
-        return LOOKUP[distance as usize - 1];
-    }
+    debug_assert!((1..=32768).contains(&distance));
 
-    let mut dist_sym = 29;
-    while dist_sym > 0 && distance < DIST_SYM_TO_DIST_BASE[dist_sym as usize] {
-        dist_sym -= 1;
+    let d = u32::from(distance) - 1;
+    if d < 2 {
+        return d as u8;
     }
-    dist_sym
+    let log2 = d.ilog2();
+    (2 * log2 + ((d >> (log2 - 1)) & 1)) as u8
 }
 
 pub(crate) enum Symbol {
@@ -246,19 +249,19 @@ pub(crate) fn write_block<W: Write>(
                 dist_sym,
             } => {
                 let sym = LENGTH_TO_SYMBOL[*length as usize - 3] as usize;
-                writer.write_bits(codes[sym] as u64, lengths[sym])?;
                 let len_extra = LENGTH_TO_LEN_EXTRA[*length as usize - 3];
-                let extra = (((*length as u32) - 3) & BITMASKS[len_extra as usize]) as u64;
-                writer.write_bits(extra, len_extra)?;
+                let dist_sym = *dist_sym as usize;
 
-                writer.write_bits(
-                    dist_codes[*dist_sym as usize] as u64,
-                    dist_lengths[*dist_sym as usize],
-                )?;
-                let dist_extra = DIST_SYM_TO_DIST_EXTRA[*dist_sym as usize];
-                let extra = *distance - DIST_SYM_TO_DIST_BASE[*dist_sym as usize];
-
-                writer.write_bits(extra as u64, dist_extra)?;
+                // The whole backref is at most 15 + 5 + 15 + 13 = 48 bits, so write it in one go.
+                let mut bits = codes[sym] as u64;
+                let mut nbits = lengths[sym];
+                bits |= ((*length as u64 - 3) & BITMASKS[len_extra as usize] as u64) << nbits;
+                nbits += len_extra;
+                bits |= (dist_codes[dist_sym] as u64) << nbits;
+                nbits += dist_lengths[dist_sym];
+                bits |= ((*distance - DIST_SYM_TO_DIST_BASE[dist_sym]) as u64) << nbits;
+                nbits += DIST_SYM_TO_DIST_EXTRA[dist_sym];
+                writer.write_bits(bits, nbits)?;
             }
         }
     }
@@ -393,4 +396,18 @@ fn build_huffman_tree(
     assert_eq!(code, 2 << length_limit);
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_distance_symbol() {
+        for distance in 1..=32768u16 {
+            let sym = distance_to_dist_sym(distance) as usize;
+            let offset = distance - DIST_SYM_TO_DIST_BASE[sym];
+            assert!(u32::from(offset) < 1 << DIST_SYM_TO_DIST_EXTRA[sym]);
+        }
+    }
 }
